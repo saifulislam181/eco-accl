@@ -1,84 +1,78 @@
+"""Non-destructive tensor stress harness (NDTSH), v2: measures, never simulates."""
 import time
+import statistics
 import logging
-import numpy as np
-from src.telemetry.telemetry_extractor import extract_telemetry
-from config import DEFAULT_STRESS_DURATION_SEC, DEFAULT_MATRIX_SIZE
+
+from config import (DEFAULT_TRIAL_DURATION_SEC, DEFAULT_TRIALS, DEFAULT_MATRIX_SIZE,
+                    WARMUP_ITERS, SAMPLE_HZ, ALLOW_TF32)
+from src.telemetry.telemetry_extractor import TelemetrySampler
 
 try:
     import torch
-    TORCH_AVAILABLE = True
-except ImportError:
-    TORCH_AVAILABLE = False
+    TORCH_IMPORT_ERROR = None
+except Exception as e:                       # ImportError or a broken CUDA install
+    torch = None
+    TORCH_IMPORT_ERROR = f"{type(e).__name__}: {e}"
 
 logger = logging.getLogger("Tensor_Stress")
 
-def run_tensor_stress_test(gpu_info, duration_sec=DEFAULT_STRESS_DURATION_SEC, matrix_size=DEFAULT_MATRIX_SIZE):
-    """
-    Executes a transient GEMM stress workload to measure compute yield and dynamic thermals.
-    When CUDA is not available, uses simulated telemetry to represent GPU load behavior.
-    """
-    start_time = time.time()
-    telemetry_samples = []
-    
-    logger.info(f"Starting NDTSH Stress Test on {gpu_info['name']} for {duration_sec}s...")
 
-    # Check if CUDA is available and GPU is real
-    use_cuda = TORCH_AVAILABLE and torch.cuda.is_available() and (not gpu_info.get("is_simulated"))
+def run_tensor_stress_test(gpu_info, trial_duration_sec=DEFAULT_TRIAL_DURATION_SEC,
+                           trials=DEFAULT_TRIALS, matrix_size=DEFAULT_MATRIX_SIZE):
+    result = {"cuda_used": False, "reason": None, "trials": [], "median_tflops": None,
+              "tflops_cv": None, "matrix_size": matrix_size, "tf32": ALLOW_TF32,
+              "samples": [], "torch_version": getattr(torch, "__version__", None)}
 
-    if use_cuda:
-        device = torch.device(f"cuda:{gpu_info['index']}")
-        try:
-            total_mem_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
-            if total_mem_gb < 4.0:
-                matrix_size = 2048
-            elif total_mem_gb < 8.0:
-                matrix_size = 4096
+    if gpu_info.get("is_simulated"):
+        result["reason"] = "no physical GPU detected (simulated target)"
+        return result
+    if torch is None:
+        result["reason"] = f"torch not importable ({TORCH_IMPORT_ERROR})"
+        return result
+    if not torch.cuda.is_available():
+        result["reason"] = (f"torch {torch.__version__} has no CUDA (CPU-only build?). "
+                            "Install the CUDA build of torch; nothing was measured.")
+        return result
 
-            logger.info(f"Allocating GEMM matrices of size {matrix_size}x{matrix_size} on CUDA...")
-            a = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
-            b = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
-        except Exception as e:
-            logger.warning(f"CUDA memory allocation warning ({e}). Lowering matrix size to 1024.")
-            matrix_size = 1024
-            try:
-                a = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
-                b = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
-            except:
-                use_cuda = False
-                logger.warning("CUDA allocation failed. Falling back to CPU simulation.")
+    device = torch.device(f"cuda:{gpu_info['index']}")
+    torch.backends.cuda.matmul.allow_tf32 = ALLOW_TF32
+    torch.backends.cudnn.allow_tf32 = ALLOW_TF32
+    try:
+        a = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+        b = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+    except Exception as e:
+        result["reason"] = f"CUDA allocation failed: {e}"
+        return result
 
-    if not use_cuda:
-        logger.info("CUDA not available. Running CPU fallback with simulated GPU telemetry.")
-    
-    ops_completed = 0
-    while time.time() - start_time < duration_sec:
-        if use_cuda:
-            for _ in range(5):
-                _ = torch.matmul(a, b)
-                ops_completed += 1
-            torch.cuda.synchronize()
-        else:
-            # CPU fallback: just do some work to simulate load
-            a_cpu = np.random.randn(1024, 1024).astype(np.float32)
-            b_cpu = np.random.randn(1024, 1024).astype(np.float32)
-            _ = np.matmul(a_cpu, b_cpu)
-            ops_completed += 1
+    flops_per_mm = 2.0 * matrix_size ** 3
+    for _ in range(WARMUP_ITERS):
+        torch.matmul(a, b)
+    torch.cuda.synchronize(device)
 
-        sample = extract_telemetry(gpu_info)
-        
-        # If we're running in CPU mode but GPU is real, simulate the load effect
-        if not use_cuda:
-            sample = extract_telemetry(gpu_info)
-            sample["is_simulated"] = True
-            elapsed = time.time() - start_time
-            sample["temperature_c"] = min(80.0, 42.5 + (elapsed * 15.0))
-            sample["power_watts"] = min(220.0, 65.0 + (elapsed * 70.0))
-            # বাড়তি: বুট ক্লকও সিমুলেট করুন (210 MHz → 1770 MHz)
-            sample["boost_clock_mhz"] = int(min(1770, 210 + (elapsed * 500)))
+    sampler = TelemetrySampler(gpu_info, hz=SAMPLE_HZ)
+    sampler.start()
+    for i in range(trials):
+        sampler.label = f"trial{i + 1}"
+        start_ev, end_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        iters, t0 = 0, time.perf_counter()
+        start_ev.record()
+        while time.perf_counter() - t0 < trial_duration_sec:
+            for _ in range(10):
+                torch.matmul(a, b)
+            iters += 10
+            torch.cuda.synchronize(device)
+        end_ev.record()
+        torch.cuda.synchronize(device)
+        secs = start_ev.elapsed_time(end_ev) / 1000.0
+        tflops = iters * flops_per_mm / secs / 1e12
+        result["trials"].append({"trial": i + 1, "iters": iters, "seconds": round(secs, 3), "tflops": round(tflops, 3)})
+        logger.info(f"trial {i + 1}/{trials}: {tflops:.2f} TFLOPS ({iters} GEMMs in {secs:.2f}s)")
+    result["samples"] = sampler.stop()
 
-        telemetry_samples.append(sample)
-        time.sleep(0.05)
-
-    elapsed_total = time.time() - start_time
-    logger.info(f"NDTSH completed. Executed {ops_completed} GEMM ops in {elapsed_total:.3f}s across {len(telemetry_samples)} samples.")
-    return telemetry_samples
+    vals = [t["tflops"] for t in result["trials"]]
+    result["median_tflops"] = round(statistics.median(vals), 3)
+    result["tflops_cv"] = round(statistics.pstdev(vals) / statistics.fmean(vals), 4) if len(vals) > 1 else None
+    result["cuda_used"] = True
+    del a, b
+    torch.cuda.empty_cache()
+    return result

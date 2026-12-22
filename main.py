@@ -1,52 +1,87 @@
+"""EcoAccel-ITAD v2 pipeline. Exit code 0 = valid measurement, 2 = INVALID (nothing credible measured)."""
 import sys
+import json
+import time
+import argparse
 import logging
+import platform
+
+from config import (DEFAULT_TRIAL_DURATION_SEC, DEFAULT_TRIALS, DEFAULT_MATRIX_SIZE, DEFAULT_OUTPUT_DIR)
 from src.telemetry.gpu_detection import detect_gpus
-from src.telemetry.telemetry_extractor import extract_telemetry
+from src.telemetry.telemetry_extractor import extract_telemetry, pynvml, PYNVML_AVAILABLE
 from src.stress.tensor_stress_test import run_tensor_stress_test
 from src.scoring.health_scorer import calculate_health_score
 from src.carbon.carbon_calculator import calculate_avoided_carbon
-from src.reporting.pdf_generator import generate_pdf_report
+from src.reporting.pdf_generator import generate_pdf_report, record_digest
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
-)
-logger = logging.getLogger("Main_Pipeline")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+log = logging.getLogger("Main_Pipeline")
 
-def run_ecoaccel_pipeline():
-    logger.info("=== EcoAccel-ITAD Diagnostic & Carbon Accounting Engine ===")
 
-    try:
-        # Step 1: Hardware Detection
-        gpus = detect_gpus()
-        if not gpus:
-            logger.error("No active hardware or simulated target available. Exiting.")
-            sys.exit(1)
+def run(args):
+    if args.poh is not None and not args.poh_source:
+        log.error("--poh needs --poh-source (an invented number would be a fabricated input)")
+        return 3
+    gpus = detect_gpus()
+    target = gpus[0]
+    if target.get("is_simulated"):
+        log.error("No physical NVIDIA GPU / NVML. The run is INVALID (no simulated certificates in v2).")
+    log.info(f"[1/5] Target: {target['name']} (index {target['index']})")
 
-        target_gpu = gpus[0]
-        logger.info(f"[1/5] Target Accelerator: {target_gpu['name']} (Index: {target_gpu['index']})")
+    baseline = extract_telemetry(target)
+    log.info(f"[2/5] Baseline temp={baseline.get('temperature_c')} C power={baseline.get('power_watts')} W "
+             f"ecc={baseline.get('ecc_note')} errors={baseline.get('errors')}")
 
-        # Step 2: Baseline Telemetry Extraction
-        baseline = extract_telemetry(target_gpu)
-        logger.info(f"[2/5] Baseline Temp: {baseline['temperature_c']} C | Power: {baseline['power_watts']} W")
+    stress = run_tensor_stress_test(target, args.duration, args.trials, args.matrix)
+    log.info(f"[3/5] Stress: cuda_used={stress['cuda_used']} median_tflops={stress['median_tflops']} "
+             f"reason={stress['reason']}")
 
-        # Step 3: Non-Destructive Tensor Stress Harness (NDTSH)
-        stress_samples = run_tensor_stress_test(target_gpu, duration_sec=1.80)
-        logger.info(f"[3/5] Stress test complete. Total telemetry samples collected: {len(stress_samples)}")
+    base_rec = None
+    if args.baseline_json:
+        br = json.load(open(args.baseline_json, encoding="utf-8"))
+        if br["gpu"]["name"] != target["name"] or not br["health"].get("median_tflops"):
+            log.error("baseline record is for a different GPU model or has no TFLOPS; ignoring it")
+        else:
+            base_rec = {"median_tflops": br["health"]["median_tflops"]}
+    health = calculate_health_score(baseline, stress, args.poh, args.poh_source, args.ref_tflops, base_rec)
+    carbon = calculate_avoided_carbon(health)
+    log.info(f"[4/5] valid={health['valid']} S_accel={health['s_accel']} status={health['status']} "
+             f"C_saved={carbon['c_saved_kg_co2e']} ({carbon['note']})")
 
-        # Step 4: Health Scoring & Carbon Calculation
-        health_metrics = calculate_health_score(baseline, stress_samples, poh_hours=14000.0)
-        carbon_metrics = calculate_avoided_carbon(health_metrics)
-        logger.info(f"[4/5] Score S_accel: {health_metrics['s_accel']} | Avoided Carbon: {carbon_metrics['c_saved_kg_co2e']} kg CO2e")
+    env = {"python": platform.python_version(), "os": platform.platform(), "torch": stress.get("torch_version"),
+           "driver": None}
+    if PYNVML_AVAILABLE and target.get("handle") is not None:
+        try:
+            d = pynvml.nvmlSystemGetDriverVersion()
+            env["driver"] = d.decode() if isinstance(d, bytes) else d
+        except Exception:
+            pass
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    record = {"issued_utc": stamp, "gpu": {"name": target["name"], "index": target["index"]},
+              "environment": env, "args": vars(args), "baseline": baseline,
+              "stress": {k: v for k, v in stress.items() if k != "samples"},
+              "samples": stress["samples"], "health": health, "carbon": carbon}
+    record["digest_sha256"] = record_digest({k: v for k, v in record.items() if k != "digest_sha256"})
 
-        # Step 5: Certificate PDF Generation
-        pdf_path, digest = generate_pdf_report(target_gpu, health_metrics, carbon_metrics)
-        logger.info(f"[5/5] Audit Certificate successfully generated at: {pdf_path}")
-        logger.info(f"Audit Digest (SHA-256): {digest}")
+    out = args.out_dir.rstrip("/\\")
+    json_path = f"{out}/ecoaccel_record_{stamp}.json"
+    import os
+    os.makedirs(out, exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=1, default=str)
+    pdf_path = generate_pdf_report(record, f"{out}/ecoaccel_{'certificate' if health['valid'] else 'INVALID'}_{stamp}.pdf")
+    log.info(f"[5/5] Record: {json_path}\n      PDF: {pdf_path}\n      Digest: {record['digest_sha256']}")
+    return 0 if health["valid"] else 2
 
-    except Exception as e:
-        logger.critical(f"Unhandled exception during pipeline execution: {e}", exc_info=True)
-        sys.exit(1)
 
 if __name__ == "__main__":
-    run_ecoaccel_pipeline()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--duration", type=float, default=DEFAULT_TRIAL_DURATION_SEC, help="seconds per trial")
+    ap.add_argument("--trials", type=int, default=DEFAULT_TRIALS)
+    ap.add_argument("--matrix", type=int, default=DEFAULT_MATRIX_SIZE)
+    ap.add_argument("--ref-tflops", type=float, default=None, help="declared reference FP32 TFLOPS for this model")
+    ap.add_argument("--baseline-json", default=None, help="record JSON from a healthy unit of the same model (H_c reference)")
+    ap.add_argument("--poh", type=float, default=None, help="power-on hours from the asset record (declared)")
+    ap.add_argument("--poh-source", default=None, help="REQUIRED with --poh: where the figure came from")
+    ap.add_argument("--out-dir", default=DEFAULT_OUTPUT_DIR)
+    sys.exit(run(ap.parse_args()))

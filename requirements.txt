@@ -1,4 +1,5 @@
-torch
 numpy
 reportlab
 nvidia-ml-py
+# torch is NOT listed here on purpose: pip would install the CPU-only build on Windows.
+# Install the CUDA build first: pip install torch --index-url https://download.pytorch.org/whl/cu128   (pick the cuXXX that matches `nvidia-smi`)

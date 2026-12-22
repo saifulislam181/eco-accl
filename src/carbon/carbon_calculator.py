@@ -1,34 +1,31 @@
 import logging
-from config import (
-    BASE_EMBODIED_CARBON_KG, DEFAULT_REFURB_EFFICIENCY_GAMMA,
-    MAX_POH_HOURS, MIN_HEALTH_THRESHOLD_THETA, TARGET_LIFESPAN_EXT_YEARS
-)
+from config import (BASE_EMBODIED_CARBON_KG, DEFAULT_REFURB_EFFICIENCY_GAMMA, MAX_POH_HOURS,
+                    MIN_HEALTH_THRESHOLD_THETA, TARGET_LIFESPAN_EXT_YEARS)
 
 logger = logging.getLogger("Carbon_Calculator")
 
-def calculate_avoided_carbon(health_data, embodied_base=BASE_EMBODIED_CARBON_KG, refurb_efficiency=DEFAULT_REFURB_EFFICIENCY_GAMMA):
-    """
-    Calculates Scope 3 Avoided Embodied Carbon (C_saved) and Remaining Service Life (R_life).
-    """
-    s_accel_norm = health_data["s_accel"] / 100.0
-    poh = health_data.get("poh_hours", 14000.0)
 
-    # Remaining Service Life Factor (R_life)
-    r_life = max(0.0, 1.0 - (poh / MAX_POH_HOURS))
-    extended_years = round(s_accel_norm * TARGET_LIFESPAN_EXT_YEARS, 2)
-
-    if s_accel_norm < MIN_HEALTH_THRESHOLD_THETA:
-        c_saved = 0.0
-        extended_years = 0.0
-        logger.info(f"Health score {s_accel_norm:.2f} below threshold {MIN_HEALTH_THRESHOLD_THETA}. No carbon savings.")
-    else:
-        # C_saved Calculation
-        c_saved = round(embodied_base * s_accel_norm * r_life * refurb_efficiency, 2)
-        logger.info(f"C_saved calculated: {embodied_base} * {s_accel_norm:.2f} * {r_life:.2f} * {refurb_efficiency} = {c_saved} kg CO2e")
-
-    return {
-        "c_saved_kg_co2e": c_saved,
-        "r_life": round(r_life, 2),
-        "lifecycle_extension_years": extended_years,
-        "embodied_base_kg": embodied_base
-    }
+def calculate_avoided_carbon(health, embodied_base=BASE_EMBODIED_CARBON_KG,
+                             refurb_efficiency=DEFAULT_REFURB_EFFICIENCY_GAMMA):
+    """C_saved = C_embodied * S * R_life * gamma. R_life needs power-on hours, which NVML does not provide:
+    it must be declared by the user. Without it, no credit is computed."""
+    out = {"embodied_base_kg": embodied_base, "gamma": refurb_efficiency, "c_saved_kg_co2e": None,
+           "r_life": None, "lifecycle_extension_years": None, "note": None}
+    if not health.get("valid"):
+        out.update({"c_saved_kg_co2e": 0.0, "note": "no credit: health result INVALID"})
+        return out
+    poh = health.get("poh_hours")
+    s = health["s_accel"] / 100.0
+    if s < MIN_HEALTH_THRESHOLD_THETA:
+        out.update({"c_saved_kg_co2e": 0.0, "lifecycle_extension_years": 0.0,
+                    "note": f"health {s:.2f} below threshold {MIN_HEALTH_THRESHOLD_THETA}"})
+        return out
+    out["lifecycle_extension_years"] = round(s * TARGET_LIFESPAN_EXT_YEARS, 2)
+    if poh is None:
+        out["note"] = "credit unavailable: power-on hours not declared (use --poh from the asset record)"
+        return out
+    r_life = max(0.0, 1.0 - poh / MAX_POH_HOURS)
+    out["r_life"] = round(r_life, 3)
+    out["c_saved_kg_co2e"] = round(embodied_base * s * r_life * refurb_efficiency, 2)
+    out["note"] = f"PoH {poh} h is declared, not measured ({health.get('poh_source') or 'unspecified source'})"
+    return out

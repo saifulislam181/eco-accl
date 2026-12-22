@@ -1,15 +1,7 @@
 import logging
 
 # Try to import nvidia-ml-py (newer) or pynvml (older, deprecated)
-try:
-    import nvidia_ml_py as pynvml
-    PYNVML_AVAILABLE = True
-except ImportError:
-    try:
-        import pynvml
-        PYNVML_AVAILABLE = True
-    except ImportError:
-        PYNVML_AVAILABLE = False
+from src.telemetry.telemetry_extractor import pynvml, PYNVML_AVAILABLE
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("GPU_Detection")
