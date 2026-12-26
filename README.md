@@ -31,3 +31,7 @@ Options: `--duration` (s per trial, default 6) `--trials` (default 3) `--matrix`
 - Run 5-10 times with the card cool/warm, record power plan and driver; report mean and spread.
 - The score is a heuristic. It is not validated against failure data.
 - C_embodied = 650 kg is a representative baseline, not a published figure.
+
+## records/
+
+The two runs reported in the paper. Run A (`ecoaccel_record_20261222T015100Z.json`) was produced by v2.0 code, which scored compute against an assumed vendor-peak reference; that method is superseded and its score and carbon figure are not valid results. The v2.0 code itself is not in this repository. Run B (`ecoaccel_record_20261222T015737Z.json`, with its PDF) is from v2.1 and is correctly marked INVALID because no healthy same-model reference exists.
